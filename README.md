@@ -1,5 +1,7 @@
 # rtex.nvim
 
+> **Vibe-coded project.**
+
 Realtime rendering of LaTeX formulas inside Markdown buffers in Neovim.
 
 - `$...$` and `\(...\)` render inline.
