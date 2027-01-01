@@ -29,6 +29,7 @@ local function decode(image)
     width = image.width,
     height = image.height,
     focus = image.focus,
+    complete = not image.tiles or ((image.firstTile or 0) == 0 and #image.tiles == image.height),
   }
 end
 
@@ -122,7 +123,7 @@ function M.render(text, display, config, color, max_width, callback, cursor)
     maxHeight = config.max_height,
     maxWidth = max_width,
     previewRows = config.preview_rows,
-    floatingPreview = config.floating_preview,
+    floatingPreview = config.floating_preview and not (cursor and cursor.full),
     cursor = cursor and cursor.offset or nil,
     cursorColor = cursor and cursor.color or nil,
   })

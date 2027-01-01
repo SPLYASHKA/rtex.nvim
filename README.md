@@ -6,7 +6,7 @@ Realtime rendering of LaTeX formulas inside Markdown buffers in Neovim.
 
 - `$...$` and `\(...\)` render inline.
 - `$$...$$` and `\[...\]` render as display equations, including multiline blocks.
-- Normal-mode browsing keeps equations rendered. Entering Insert mode or using `:RtexEdit` reveals the source and highlights the current expression in a live image. Short equations preview below the source; long equations use a floating preview near the cursor.
+- Normal-mode browsing keeps equations rendered. Entering Insert mode or using `:RtexEdit` reveals the source and highlights the current expression in a live image. The complete rendered image previews below the source whenever it fits in the window; otherwise, a floating preview near the cursor shows the focused portion.
 - A persistent MathJax worker renders equations to SVG and rasterizes them with resvg. Images use a supersampled, cell-aligned transparent canvas to preserve glyph proportions.
 - Markdown fenced code, inline code and YAML frontmatter are ignored.
 
@@ -52,7 +52,7 @@ require('rtex').setup({
   center_display = true, -- center display equations and live preview
   edit_mode = 'insert', -- 'insert', 'cursor' or 'manual'
   live_preview = true,
-  floating_preview = true, -- use a floating preview when the block is long or does not fit below
+  floating_preview = true, -- use a floating preview when the complete image does not fit below
   preview_rows = 8,       -- maximum height of the floating preview
   cursor_highlight = true,
   keep_last_valid = true, -- retain the last valid preview during structural errors
@@ -74,6 +74,15 @@ Adjust `cell_width` and `cell_height` to match the aspect ratio of your terminal
 vim.keymap.set('n', '<leader>me', '<cmd>RtexEdit<CR>', { desc = 'Edit LaTeX formula' })
 ```
 
+Use `:RtexToggleEditMode` to switch between cursor-driven editing and the last
+browsing mode (`insert` or `manual`) without leaving the current buffer.
+`:RtexEditMode insert`, `:RtexEditMode cursor`, and `:RtexEditMode manual` select
+an exact mode. A Normal-mode mapping can toggle it at any time:
+
+```lua
+vim.keymap.set('n', '<leader>mt', '<cmd>RtexToggleEditMode<CR>', { desc = 'Toggle LaTeX edit mode' })
+```
+
 Use `:RtexTogglePreview` to temporarily hide or restore the live preview while keeping the formula editable. For example, map it in Normal and Insert mode:
 
 ```lua
@@ -81,3 +90,38 @@ vim.keymap.set({ 'n', 'i' }, '<M-p>', '<cmd>RtexTogglePreview<CR>', { desc = 'To
 ```
 
 Commands `:RtexEnable`, `:RtexDisable`, `:RtexToggle`, and `:RtexRefresh` control the renderer.
+
+## LaTeX in diagnostics
+
+`rtex` registers an opt-in `vim.diagnostic` handler for plugins that want to
+include rendered equations in diagnostic messages. Load `rtex` first, then
+configure the handler for the plugin's diagnostic namespace:
+
+```lua
+local ns = vim.api.nvim_create_namespace('math-review')
+
+vim.diagnostic.config({
+  ['rtex/virtual_lines'] = true,
+  virtual_lines = false,
+  virtual_text = false,
+}, ns)
+
+vim.diagnostic.set(ns, 0, {
+  {
+    lnum = 12,
+    col = 0,
+    severity = vim.diagnostic.severity.WARN,
+    message = [[The derivative should be $2x$, since $(x^2)' = 2x$.
+$$
+\frac{d}{dx}x^2 = 2x
+$$]],
+  },
+})
+```
+
+The handler displays inline and block equations in virtual lines, using the
+same worker and cache as the Markdown renderer. Diagnostics inside a collapsed
+formula are placed after that formula. Standard diagnostic signs, severity,
+filtering, and navigation remain available. When rendering is unavailable or
+disabled, messages remain readable as plain virtual lines. Clearing a
+diagnostic namespace also clears its rendered images.

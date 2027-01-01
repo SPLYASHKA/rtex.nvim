@@ -3,8 +3,11 @@ local api = vim.api
 local parser = require('rtex.parser')
 local renderer = require('rtex.renderer')
 local preview = require('rtex.preview')
+local diagnostic = require('rtex.diagnostic')
 local namespace = api.nvim_create_namespace('rtex')
+local diagnostic_namespace = api.nvim_create_namespace('rtex-diagnostics')
 local edit_namespace = api.nvim_create_namespace('rtex-edit')
+local edit_modes = { 'insert', 'cursor', 'manual' }
 local defaults = {
   filetypes = { 'markdown' },
   debounce_ms = 30,
@@ -28,6 +31,7 @@ local defaults = {
   cursor_highlight_group = 'RtexCursor',
 }
 local config = vim.deepcopy(defaults)
+local browsing_mode = defaults.edit_mode
 local enabled = true
 local state, cache, pending = nil, {}, {}
 local running, revision, request = 0, 0, 0
@@ -49,6 +53,46 @@ local function delete_image(image)
   pcall(vim.ui.img.del, image.id)
 end
 
+local function layout_changed(current)
+  api.nvim_exec_autocmds('User', {
+    pattern = 'InlineImageLayoutChanged',
+    modeline = false,
+    data = { source = 'rtex', buf = current.buf, win = current.win },
+  })
+end
+
+local function publish_layout(current)
+  -- Extmark IDs change on each refresh. Compare only the decorations that can move other images.
+  local shape = {}
+  for _, ns in ipairs({ namespace, diagnostic_namespace }) do
+    for _, mark in ipairs(api.nvim_buf_get_extmarks(current.buf, ns, 0, -1, { details = true })) do
+      local opts = mark[4]
+      local inline = opts.virt_text_pos == 'inline' and opts.virt_text or false
+      local rows = opts.virt_lines and #opts.virt_lines or 0
+      if rows > 0 or inline or opts.conceal ~= nil or opts.conceal_lines ~= nil then
+        shape[#shape + 1] = {
+          mark[2],
+          mark[3],
+          opts.end_row or false,
+          opts.end_col or false,
+          rows,
+          opts.virt_lines_above or false,
+          inline,
+          opts.conceal or false,
+          opts.conceal_lines or false,
+        }
+      end
+    end
+  end
+  if not vim.deep_equal(current.layout, shape) then
+    local previous = current.layout
+    current.layout = shape
+    if previous or #shape > 0 then
+      layout_changed(current)
+    end
+  end
+end
+
 local function clear()
   if not state then
     return
@@ -59,12 +103,22 @@ local function clear()
   preview.close()
   if api.nvim_buf_is_valid(state.buf) then
     api.nvim_buf_clear_namespace(state.buf, namespace, 0, -1)
+    diagnostic.plain(state.buf)
   end
   if api.nvim_win_is_valid(state.win) then
     vim.wo[state.win].conceallevel = state.conceallevel
     vim.wo[state.win].concealcursor = state.concealcursor
   end
+  local previous = state
   state = nil
+  if
+    previous.layout
+    and #previous.layout > 0
+    and api.nvim_win_is_valid(previous.win)
+    and api.nvim_buf_is_valid(previous.buf)
+  then
+    layout_changed(previous)
+  end
 end
 
 local function schedule(delay)
@@ -233,7 +287,7 @@ local function options_equal(a, b)
   return a.row == b.row and a.col == b.col and a.width == b.width and a.height == b.height
 end
 
-local function show_images(placements, win, info)
+local function show_images(placements, win, info, diagnostic_groups)
   local next_images = {}
   local top, left = unpack(api.nvim_win_get_position(win))
   local bottom, right = top + api.nvim_win_get_height(win), left + api.nvim_win_get_width(win)
@@ -344,6 +398,7 @@ local function show_images(placements, win, info)
     end
   end
 
+  vim.list_extend(placements, diagnostic.positions(win, diagnostic_groups or {}))
   local float_bounds = preview.bounds()
   local function covered(opts)
     return float_bounds
@@ -354,7 +409,7 @@ local function show_images(placements, win, info)
   end
   for _, placement in ipairs(placements) do
     local opts = position(placement)
-    if opts and (placement.screen or not covered(opts)) then
+    if opts and (placement.floating or not covered(opts)) then
       local previous = state.images[placement.id]
       local ok, id
       if previous then
@@ -495,7 +550,8 @@ refresh = function()
   local available = math.max(1, api.nvim_win_get_width(win) - info.textoff - 1)
   local foreground = color()
   local placements = {}
-  local float_request, short_preview
+  local rendered_blocks = {}
+  local float_request, adaptive_preview
   -- Normal-mode movement and scrolling do not enter edit mode. An explicit
   -- selection or an insert/replace session activates the source preview.
   local hovered = formula_at(state.equations, cursor)
@@ -508,9 +564,15 @@ refresh = function()
     local offset = config.cursor_highlight and config.live_preview and cursor_offset(current, cursor)
     if offset then
       local accent = highlight_color()
-      highlighted_id = current_id .. ':' .. offset .. ':' .. accent
+      local previous_inline = state.inline_preview
+      local full = config.floating_preview
+        and previous_inline
+        and previous_inline.row == current.row
+        and previous_inline.col == current.col
+        and previous_inline.height > config.preview_rows
+      highlighted_id = current_id .. ':' .. offset .. ':' .. accent .. (full and ':full' or '')
       if not cache[highlighted_id] then
-        start(current, highlighted_id, foreground, available, { offset = offset, color = accent })
+        start(current, highlighted_id, foreground, available, { offset = offset, color = accent, full = full })
       end
     end
     if not cache[current_id] then
@@ -596,21 +658,41 @@ refresh = function()
         entry.used = revision
         local image = (eq.block or active) and entry.image.full or entry.image.inline
         local width, height = image.width, image.height
+        if eq.block and not active then
+          local source_rows = eq.end_row - eq.row + 1
+          local groups = image.tiles and math.min(height, source_rows) or 1
+          rendered_blocks[eq] = eq.row + math.floor((groups - 1) * source_rows / groups)
+        end
         local spacing = block_spacing(buf, eq, state.equations[index + 1])
         local request_id = render_id .. ':' .. eq.row .. ':' .. eq.col .. ':' .. tostring(active)
-        local want_float = active and config.live_preview and config.floating_preview
-        local request
-        if want_float then
-          request = {
-            id = request_id,
-            image = image,
-            error = error_message,
-            stale = stale,
-            focus = math.floor((cursor[1] - 1 - eq.row) / math.max(1, eq.end_row - eq.row) * (height - 1)),
+        local adaptive = active and config.live_preview and config.floating_preview
+        if adaptive then
+          -- Decide after drawing the source layout. The number of rendered
+          -- rows determines whether the preview fits, independent of the
+          -- floating window's crop height.
+          local full_image, full_id = image, request_id
+          if not image.complete then
+            local base = cache[id]
+            local base_image = base and base.image and base.image.full
+            if base_image and base_image.complete and base_image.width == width and base_image.height == height then
+              full_image, full_id = base_image, id .. ':' .. eq.row .. ':' .. eq.col .. ':true'
+            else
+              full_image = nil
+            end
+          end
+          adaptive_preview = {
+            eq = eq,
+            spacing = spacing,
+            full_image = full_image,
+            full_id = full_id,
+            request = {
+              id = request_id,
+              image = image,
+              error = error_message,
+              stale = stale,
+              focus = math.floor((cursor[1] - 1 - eq.row) / math.max(1, eq.end_row - eq.row) * (height - 1)),
+            },
           }
-        end
-        if want_float and (image.tiles or eq.end_row - eq.row + 1 > config.preview_rows) then
-          float_request = request
         elseif image.tiles then
           place_tiles(buf, eq, image, request_id, active, spacing, placements)
         else
@@ -665,32 +747,71 @@ refresh = function()
               centered = config.center_display and (eq.block or active),
               marks = marks,
             }
-            if want_float and eq.block then
-              short_preview = { request = request, placement = placements[#placements] }
-            end
           end
         end
       end
     end
   end
+  local diagnostic_groups = diagnostic.layout(
+    buf,
+    win,
+    state.equations,
+    current,
+    rendered_blocks,
+    function(eq, fg, max_width, visible)
+      local id = key(eq, fg, max_width)
+      local entry = cache[id]
+      if not entry and visible then
+        start(eq, id, fg, max_width)
+      end
+      if entry and entry.image then
+        revision = revision + 1
+        entry.used = revision
+        return entry.image, id
+      end
+    end,
+    foreground
+  )
   vim.fn.winrestview(view)
   vim.cmd.redraw()
-  if short_preview then
-    local placement = short_preview.placement
-    local pos = vim.fn.screenpos(win, placement.row + 1, placement.col + 1)
+  state.inline_preview = nil
+  if adaptive_preview then
+    local eq = adaptive_preview.eq
+    local image = adaptive_preview.full_image
+    local last_line = api.nvim_buf_get_lines(buf, eq.end_row, eq.end_row + 1, false)[1]
+    local mark_col = math.max(0, #last_line - 1)
+    local pos = vim.fn.screenpos(win, eq.end_row + 1, mark_col + 1)
     local top = api.nvim_win_get_position(win)[1]
-    if pos.row == 0 or pos.row + placement.height > top + api.nvim_win_get_height(win) then
-      for _, mark in ipairs(placement.marks) do
-        api.nvim_buf_del_extmark(buf, namespace, mark)
+    if image and pos.row > 0 and pos.row + image.height <= top + api.nvim_win_get_height(win) then
+      state.inline_preview = { row = eq.row, col = eq.col, height = image.height }
+      if image.tiles then
+        place_tiles(buf, eq, image, adaptive_preview.full_id, true, adaptive_preview.spacing, placements)
+      else
+        local mark = api.nvim_buf_set_extmark(buf, namespace, eq.end_row, 0, {
+          virt_lines = blank_lines(image.width, image.height + adaptive_preview.spacing),
+          priority = 200,
+        })
+        placements[#placements + 1] = {
+          id = adaptive_preview.full_id,
+          image = image,
+          width = image.width,
+          height = image.height,
+          row = eq.end_row,
+          col = mark_col,
+          below = true,
+          centered = config.center_display,
+          marks = { mark },
+        }
       end
-      for i, item in ipairs(placements) do
-        if item == placement then
-          table.remove(placements, i)
-          break
-        end
-      end
-      float_request = short_preview.request
+      vim.fn.winrestview(view)
       vim.cmd.redraw()
+      -- If the current highlight was cropped for a float, request the complete
+      -- highlight now; meanwhile the uncropped base image remains visible.
+      if not adaptive_preview.request.image.complete and highlighted_id and not highlighted_id:match(':full$') then
+        schedule()
+      end
+    else
+      float_request = adaptive_preview.request
     end
   end
   if float_request then
@@ -699,7 +820,10 @@ refresh = function()
     preview.close()
   end
   vim.cmd.redraw()
-  show_images(placements, win, info)
+  show_images(placements, win, info, diagnostic_groups)
+  if state then
+    publish_layout(state)
+  end
 end
 
 function M.enable()
@@ -747,6 +871,23 @@ function M.edit()
   schedule()
 end
 
+function M.set_edit_mode(mode)
+  assert(vim.tbl_contains(edit_modes, mode), 'rtex: invalid edit_mode')
+  if mode ~= 'cursor' then
+    browsing_mode = mode
+  end
+  if config.edit_mode ~= mode then
+    clear_manual()
+    config.edit_mode = mode
+    schedule()
+  end
+  return config.edit_mode
+end
+
+function M.toggle_edit_mode()
+  return M.set_edit_mode(config.edit_mode == 'cursor' and browsing_mode or 'cursor')
+end
+
 function M.toggle_preview()
   config.live_preview = not config.live_preview
   schedule()
@@ -765,10 +906,12 @@ function M.setup(opts)
   renderer.stop()
   cache = {}
   config = vim.tbl_deep_extend('force', vim.deepcopy(defaults), opts or {})
-  assert(vim.tbl_contains({ 'insert', 'cursor', 'manual' }, config.edit_mode), 'rtex: invalid edit_mode')
+  assert(vim.tbl_contains(edit_modes, config.edit_mode), 'rtex: invalid edit_mode')
+  browsing_mode = config.edit_mode ~= 'cursor' and config.edit_mode or defaults.edit_mode
   enabled = true
   supported = nil
   api.nvim_set_hl(0, 'RtexCursor', { default = true, link = 'DiagnosticError' })
+  diagnostic.setup(schedule)
   local group = api.nvim_create_augroup('Rtex', { clear = true })
   api.nvim_create_autocmd({
     'BufEnter',
@@ -793,6 +936,16 @@ function M.setup(opts)
         and state.buf == api.nvim_get_current_buf()
         and state.tick ~= api.nvim_buf_get_changedtick(state.buf)
       schedule(changed and config.debounce_ms or 0)
+    end,
+  })
+  api.nvim_create_autocmd('User', {
+    group = group,
+    pattern = 'InlineImageLayoutChanged',
+    callback = function(event)
+      local data = event.data
+      if state and data and data.source ~= 'rtex' and data.win == state.win and data.buf == state.buf then
+        schedule()
+      end
     end,
   })
   api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI', 'TextChangedP' }, {
@@ -826,9 +979,27 @@ function M.setup(opts)
     RtexRefresh = M.refresh,
     RtexEdit = M.edit,
     RtexTogglePreview = M.toggle_preview,
+    RtexToggleEditMode = function()
+      M.toggle_edit_mode()
+    end,
   }) do
     api.nvim_create_user_command(name, fn, { force = true })
   end
+  api.nvim_create_user_command('RtexEditMode', function(command)
+    if command.args == '' then
+      vim.api.nvim_echo({ { 'rtex: ' .. config.edit_mode, 'Normal' } }, false, {})
+    else
+      M.set_edit_mode(command.args)
+    end
+  end, {
+    nargs = '?',
+    force = true,
+    complete = function(lead)
+      return vim.tbl_filter(function(mode)
+        return vim.startswith(mode, lead)
+      end, edit_modes)
+    end,
+  })
   schedule()
 end
 

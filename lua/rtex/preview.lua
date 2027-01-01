@@ -20,8 +20,8 @@ local function clamp(value, lower, upper)
   return math.max(lower, math.min(upper, value))
 end
 
--- Prefer a space beside the source cursor. When the equation is wide, use
--- the larger of the areas above and below it without obscuring the cursor.
+-- Use only the space above or below the entire source line. A preview
+-- beside the cursor can still cover the rest of the expression being edited.
 local function geometry(win, cursor, image, rows)
   local top, left = unpack(api.nvim_win_get_position(win))
   local width, height = api.nvim_win_get_width(win), api.nvim_win_get_height(win)
@@ -31,40 +31,33 @@ local function geometry(win, cursor, image, rows)
   if pos.row == 0 then
     return
   end
-  local border = image.width + 2 <= width and height >= 3 and 1 or 0
-  local total_width = image.width + 2 * border
-  local max_rows = math.max(1, math.min(rows, image.height))
-  local col, row, count
-  local right_space, left_space = right - pos.col, pos.col - left - 1
-  if right_space >= total_width + 1 or left_space >= total_width + 1 then
-    count = math.min(max_rows, height - 2 * border)
-    if right_space >= total_width + 1 then
-      col = pos.col + 1
-    else
-      col = pos.col - total_width - 2
-    end
-    row = clamp(pos.row - 1 - math.floor(count / 2), top, bottom - count - 2 * border)
-  else
-    local above, below = pos.row - top - 1, bottom - pos.row
-    local space = math.max(above, below)
-    if space <= 2 * border then
-      border = 0
-      total_width = image.width
-    end
-    count = math.min(max_rows, space - 2 * border)
-    col = clamp(left + textoff + math.floor((width - textoff - total_width) / 2), left, right - total_width)
-    if below >= above then
-      row = pos.row
-    else
-      row = pos.row - 1 - count - 2 * border
-    end
+  local first, last = pos.row, pos.row
+  if vim.wo[win].wrap then
+    local line = api.nvim_buf_get_lines(api.nvim_win_get_buf(win), cursor[1] - 1, cursor[1], false)[1]
+    local start_pos = vim.fn.screenpos(win, cursor[1], 1)
+    local end_pos = vim.fn.screenpos(win, cursor[1], math.max(1, #line))
+    first = start_pos.row > 0 and math.min(first, start_pos.row) or top + 1
+    last = end_pos.row > 0 and math.max(last, end_pos.row) or bottom
   end
+  local above, below = first - top - 1, bottom - last
+  local space = math.max(above, below)
+  local max_rows = math.max(1, math.min(rows, image.height))
+  local border = image.width + 2 <= width and space >= 3 and 1 or 0
+  -- Drop the frame if it would otherwise prevent a small, untiled image
+  -- from fitting. Larger images can display a shorter window of rows.
+  if not image.tiles and space - 2 * border < image.height then
+    border = 0
+  end
+  local count = math.min(max_rows, space - 2 * border)
+  local total_width = image.width + 2 * border
   if count < 1 or total_width > width then
     return
   end
   if not image.tiles and count < image.height then
     return
   end
+  local col = clamp(left + textoff + math.floor((width - textoff - total_width) / 2), left, right - total_width)
+  local row = below >= above and last or first - 1 - count - 2 * border
   return { row = row, col = col, width = image.width, height = count, border = border }
 end
 
@@ -153,6 +146,7 @@ function M.place(win, cursor, request, rows)
     return {
       {
         id = request.id .. ':float',
+        floating = true,
         image = image,
         screen = { row = row, col = col, width = image.width, height = image.height, zindex = 2 },
       },
@@ -163,6 +157,7 @@ function M.place(win, cursor, request, rows)
     local tile = start + i
     placements[i] = {
       id = request.id .. ':float:' .. tile,
+      floating = true,
       image = { data = image.tiles[tile] },
       screen = { row = row + i - 1, col = col, width = image.width, height = 1, zindex = 2 },
     }
